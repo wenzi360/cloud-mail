@@ -1,4 +1,4 @@
-name: Sync Release Assets
+name: Sync cloud-mail Release Assets
 
 on:
   schedule:
@@ -9,6 +9,11 @@ on:
         description: '即使当前仓库已存在该 Tag 的 Release，也强制覆盖同步'
         required: false
         default: false
+        type: boolean
+      include_prerelease:
+        description: '当最新 Release 为预发布版（Pre-release）时也纳入同步'
+        required: false
+        default: true
         type: boolean
 
 permissions:
@@ -28,11 +33,16 @@ jobs:
           UPSTREAM_REPO="maillab/cloud-mail"
           TARGET_REPO="${{ github.repository }}"
 
-          LATEST_TAG=$(gh release view --repo "$UPSTREAM_REPO" --json tagName -q '.tagName')
-          echo "上游最新版本 Tag: $LATEST_TAG"
+          if [ "${{ github.event.inputs.include_prerelease }}" == "false" ]; then
+            LATEST_TAG=$(gh release view --repo "$UPSTREAM_REPO" --json tagName -q '.tagName // empty')
+          else
+            LATEST_TAG=$(gh release list --repo "$UPSTREAM_REPO" --limit 1 --json tagName -q '.[0].tagName // empty')
+          fi
+
+          echo "上游最新版本 Tag: ${LATEST_TAG:-无}"
 
           if [ -z "$LATEST_TAG" ]; then
-            echo "未能获取上游 Release Tag"
+            echo "❌ 未能获取 $UPSTREAM_REPO 的 Release Tag（可能暂无公开 Release 或仓库不存在）"
             exit 1
           fi
 
@@ -56,12 +66,19 @@ jobs:
           TARGET_REPO="${{ github.repository }}"
           WORK_DIR="$(mktemp -d)"
 
-          gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir "$WORK_DIR/assets"
-          gh release view "$TAG" --repo "$UPSTREAM_REPO" --json body,name -q '{name: .name, body: .body}' > "$WORK_DIR/release.json"
+          mkdir -p "$WORK_DIR/assets"
+          gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir "$WORK_DIR/assets" || true
+          gh release view "$TAG" --repo "$UPSTREAM_REPO" --json body,name,isPrerelease -q '{name: .name, body: .body, isPrerelease: .isPrerelease}' > "$WORK_DIR/release.json"
 
           RELEASE_TITLE=$(jq -r '.name // empty' "$WORK_DIR/release.json")
           [ -z "$RELEASE_TITLE" ] && RELEASE_TITLE="$TAG"
           jq -r '.body // ""' "$WORK_DIR/release.json" > "$WORK_DIR/notes.md"
+          IS_PRERELEASE=$(jq -r '.isPrerelease' "$WORK_DIR/release.json")
+
+          PRERELEASE_FLAG=""
+          if [ "$IS_PRERELEASE" == "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
 
           gh release delete "$TAG" --repo "$TARGET_REPO" --yes 2>/dev/null || true
 
@@ -69,12 +86,14 @@ jobs:
             gh release create "$TAG" "$WORK_DIR/assets"/* \
               --repo "$TARGET_REPO" \
               --title "$RELEASE_TITLE" \
-              --notes-file "$WORK_DIR/notes.md"
+              --notes-file "$WORK_DIR/notes.md" \
+              $PRERELEASE_FLAG
           else
             gh release create "$TAG" \
               --repo "$TARGET_REPO" \
               --title "$RELEASE_TITLE" \
-              --notes-file "$WORK_DIR/notes.md"
+              --notes-file "$WORK_DIR/notes.md" \
+              $PRERELEASE_FLAG
           fi
 
           rm -rf "$WORK_DIR"
